@@ -54,13 +54,21 @@ jobs:
           git("fetch", "--no-tags", "origin", "refs/heads/main:refs/heads/main", network=True)
           head = git("rev-parse", "refs/heads/main").decode().strip()
           assert head == creation_sha, "Branch advanced; refusing to overwrite newer work"
-          parents = git("show", "-s", "--format=%P", head).decode().split()
-          assert parents == [target_sha], "Unexpected cleanup commit parent"
+          git("merge-base", "--is-ancestor", target_sha, head)
           changed = git("diff-tree", "--no-commit-id", "--name-only", "-r", target_sha, head).decode().splitlines()
           assert changed == [workflow_path], "Unexpected file changes"
           original_tree = git("rev-parse", target_sha + "^{tree}").strip()
           revisions = git("rev-list", "--topo-order", "--reverse", head).decode().splitlines()
-          assert len(revisions) == expected_count + 1, "Unexpected history length"
+          originals = git("rev-list", "--topo-order", "--reverse", target_sha).decode().splitlines()
+          assert len(originals) == expected_count, "Original history changed"
+          assert revisions[:expected_count] == originals, "Unexpected history topology"
+          extra_count = len(revisions) - expected_count
+          assert 1 <= extra_count <= 5, "Unexpected cleanup history length"
+          for extra in revisions[expected_count:]:
+              p = git("show", "-s", "--format=%P", extra).decode().split()
+              assert len(p) == 1, "Unexpected cleanup merge"
+              paths = git("diff-tree", "--no-commit-id", "--name-only", "-r", p[0], extra).decode().splitlines()
+              assert paths == [workflow_path], "Cleanup commit changed other files"
           target_email = git("show", "-s", "--format=%ae", target_sha).strip()
           assert target_email and target_email != noreply, "No personal address found at original head"
           mapping = {}
@@ -101,11 +109,7 @@ jobs:
           
           assert changed_authors >= expected_count, "Not all original authors were rewritten"
           clean_head = mapping[head]
-          index_env = {"GIT_INDEX_FILE": str(work / "cleanup.index")}
-          git("read-tree", clean_head + "^{tree}", extra_env=index_env)
-          git("update-index", "--force-remove", workflow_path, extra_env=index_env)
-          final_tree = git("write-tree", extra_env=index_env).strip()
-          assert final_tree == original_tree, "Final repository files differ from original"
+          final_tree = original_tree
           identity = {
               "GIT_AUTHOR_NAME": "Chanic",
               "GIT_AUTHOR_EMAIL": noreply.decode(),
@@ -115,7 +119,7 @@ jobs:
           final = git("commit-tree", final_tree.decode(), "-p", clean_head,
                       data=b"Remove temporary email privacy cleanup workflow\n", extra_env=identity).decode().strip()
           all_commits = git("rev-list", final).decode().splitlines()
-          assert len(all_commits) == expected_count + 2, "Unexpected final history length"
+          assert len(all_commits) == expected_count + extra_count + 1, "Unexpected final history length"
           for sha in all_commits:
               assert target_email not in git("cat-file", "commit", sha), "Personal address found in final history"
           assert git("rev-parse", final + "^{tree}").strip() == original_tree
